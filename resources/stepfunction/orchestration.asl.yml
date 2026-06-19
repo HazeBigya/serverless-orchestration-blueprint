@@ -1,0 +1,104 @@
+# Orchestration state machine (Amazon States Language).
+#
+#   ValidateAndInit -> BuildEntityDict -> GatherData (Parallel) -> AggregateResults
+#
+# GatherData fans out three independent branches concurrently:
+#   A. Warehouse query   : start -> wait -> poll -> choice -> hydrate (async loop)
+#   B. Source items      : Map fan-out over itemIds (bounded concurrency)
+#   C. (extend here)      : add more parallel branches as needed
+#
+# Every task returns only a small pointer; bulk data lives in the S3 workspace.
+# Lambda logical ids follow serverless-step-functions' convention:
+#   "<functionKey first-letter-uppercased>LambdaFunction".
+
+Comment: "Serverless async orchestration blueprint."
+StartAt: ValidateAndInit
+
+States:
+  ValidateAndInit:
+    Type: Task
+    Resource:
+      Fn::GetAtt: [ValidateAndInitLambdaFunction, Arn]
+    Retry:
+      - ErrorEquals: ["States.TaskFailed", "Lambda.ServiceException", "Lambda.TooManyRequestsException"]
+        IntervalSeconds: 2
+        MaxAttempts: 3
+        BackoffRate: 2
+    Next: BuildEntityDict
+
+  BuildEntityDict:
+    Type: Task
+    Resource:
+      Fn::GetAtt: [BuildEntityDictLambdaFunction, Arn]
+    ResultPath: $.entityDict
+    Retry:
+      - ErrorEquals: ["States.TaskFailed", "Lambda.ServiceException", "Lambda.TooManyRequestsException"]
+        IntervalSeconds: 2
+        MaxAttempts: 3
+        BackoffRate: 2
+    Next: GatherData
+
+  GatherData:
+    Type: Parallel
+    Comment: "Fan out independent data boundaries concurrently; each writes to the workspace."
+    ResultPath: $.gather
+    Branches:
+      # ── Branch A: async warehouse query (start -> wait -> poll -> hydrate) ────
+      - StartAt: StartWarehouseQuery
+        States:
+          StartWarehouseQuery:
+            Type: Task
+            Resource:
+              Fn::GetAtt: [StartWarehouseQueryLambdaFunction, Arn]
+            Next: WaitWarehouseQuery
+          WaitWarehouseQuery:
+            Type: Wait
+            Seconds: 5
+            Next: PollWarehouseQuery
+          PollWarehouseQuery:
+            Type: Task
+            Resource:
+              Fn::GetAtt: [PollWarehouseQueryLambdaFunction, Arn]
+            Next: WarehouseQueryChoice
+          WarehouseQueryChoice:
+            Type: Choice
+            Choices:
+              - Variable: $.queryState
+                StringEquals: "SUCCEEDED"
+                Next: HydrateWarehouseResult
+            Default: WaitWarehouseQuery
+          HydrateWarehouseResult:
+            Type: Task
+            Resource:
+              Fn::GetAtt: [HydrateWarehouseResultLambdaFunction, Arn]
+            End: true
+
+      # ── Branch B: Map fan-out over child items ───────────────────────────────
+      - StartAt: GatherItemsMap
+        States:
+          GatherItemsMap:
+            Type: Map
+            ItemsPath: $.itemIds
+            MaxConcurrency: 10
+            Parameters:
+              resourceId.$: $.resourceId
+              workspaceRoot.$: $.workspaceRoot
+              itemId.$: $$.Map.Item.Value
+            Iterator:
+              StartAt: GatherSourceItems
+              States:
+                GatherSourceItems:
+                  Type: Task
+                  Resource:
+                    Fn::GetAtt: [GatherSourceItemsLambdaFunction, Arn]
+                  End: true
+            End: true
+    Next: AggregateResults
+
+  AggregateResults:
+    Type: Task
+    Resource:
+      Fn::GetAtt: [AggregateResultsLambdaFunction, Arn]
+    Comment: "Read workspace artifacts, combine, write summary.json, emit document pointers."
+    ResultPath: $.result
+    End: true

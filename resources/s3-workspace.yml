@@ -1,0 +1,24 @@
+# S3 workspace bucket — holds per-run JSON artifacts that back the pointer
+# pattern. A lifecycle rule auto-expires artifacts so the workspace never grows
+# unbounded. Bucket name derives from appName + stage (no hardcoded names).
+
+Resources:
+  WorkspaceBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: ${self:custom.workspaceBucket}
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireWorkspaceArtifacts
+            Status: Enabled
+            Prefix: workspace/
+            ExpirationInDays: 30

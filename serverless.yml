@@ -1,0 +1,99 @@
+service: ${env:APP_NAME, "orchestration-blueprint"}
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Serverless Async Orchestration Blueprint
+#
+# A generic, account-agnostic Step Functions + S3-workspace pipeline. Every
+# value below derives from a single `appName` + stage or from environment
+# variables documented in .env.example. There are NO hardcoded account ids,
+# ARNs, bucket names, VPC subnets, or security groups in this file.
+# ─────────────────────────────────────────────────────────────────────────────
+
+frameworkVersion: "4"
+
+plugins:
+  - serverless-step-functions
+
+custom:
+  appName: ${self:service}
+  workspaceBucket: ${self:custom.appName}-workspace-${sls:stage}
+  jobsTable: ${self:custom.appName}-jobs-${sls:stage}
+  esbuild:
+    bundle: true
+    minify: true
+    target: node22
+    format: esm
+    platform: node
+
+provider:
+  name: aws
+  runtime: nodejs22.x
+  architecture: arm64
+  region: ${env:AWS_REGION, "ap-southeast-1"}
+  stage: ${opt:stage, "dev"}
+  memorySize: 512
+  timeout: 29
+  logRetentionInDays: 14
+  tracing:
+    lambda: true
+  environment:
+    APP_NAME: ${self:custom.appName}
+    WORKSPACE_BUCKET: ${self:custom.workspaceBucket}
+    JOBS_TABLE: ${self:custom.jobsTable}
+    # serverless-step-functions names the CFN resource <Key>StepFunctionsStateMachine.
+    # A `Ref` to a state machine returns its ARN.
+    STATE_MACHINE_ARN:
+      Ref: OrchestrationStepFunctionsStateMachine
+  iam:
+    role:
+      statements: ${file(./resources/iam.yml):statements}
+
+functions:
+  # ── HTTP control plane (async fire + poll) ──────────────────────────────────
+  triggerJob:
+    handler: src/handlers/http/trigger-job.handler
+    events:
+      - httpApi:
+          path: /jobs
+          method: post
+
+  jobStatus:
+    handler: src/handlers/http/job-status.handler
+    events:
+      - httpApi:
+          path: /jobs/{jobId}
+          method: get
+
+  # ── Step task Lambdas (no HTTP events; invoked by the state machine) ─────────
+  validateAndInit:
+    handler: src/handlers/steps/validate-and-init.handler
+  buildEntityDict:
+    handler: src/handlers/steps/build-entity-dict.handler
+    timeout: 120
+  startWarehouseQuery:
+    handler: src/handlers/steps/gather/start-warehouse-query.handler
+  pollWarehouseQuery:
+    handler: src/handlers/steps/gather/poll-warehouse-query.handler
+  hydrateWarehouseResult:
+    handler: src/handlers/steps/gather/hydrate-warehouse-result.handler
+    timeout: 120
+  gatherSourceItems:
+    handler: src/handlers/steps/gather/gather-source-items.handler
+  aggregateResults:
+    handler: src/handlers/steps/aggregate-results.handler
+    timeout: 120
+
+stepFunctions:
+  stateMachines:
+    orchestration:
+      name: ${self:custom.appName}-orchestration-${sls:stage}
+      definition: ${file(./resources/stepfunction/orchestration.asl.yml)}
+
+resources:
+  - ${file(./resources/s3-workspace.yml)}
+  - ${file(./resources/dynamodb-jobs.yml)}
+  - Outputs:
+      OrchestrationArn:
+        Description: ARN of the orchestration state machine.
+        Value:
+          Ref: OrchestrationStepFunctionsStateMachine

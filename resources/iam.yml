@@ -1,0 +1,38 @@
+# Least-privilege IAM statements for the Lambda execution role.
+#
+# Scoped to this stack's own resources only — no wildcards on real ARNs, no
+# cross-account roles. Referenced from serverless.yml provider.iam.role.statements.
+
+statements:
+  # Job-status table: read/write only this table.
+  - Effect: Allow
+    Action:
+      - dynamodb:GetItem
+      - dynamodb:PutItem
+      - dynamodb:UpdateItem
+    Resource:
+      - Fn::GetAtt: [JobsTable, Arn]
+
+  # Workspace bucket: object-level access scoped to this bucket only.
+  - Effect: Allow
+    Action:
+      - s3:GetObject
+      - s3:PutObject
+    Resource:
+      - Fn::Sub: "${WorkspaceBucket.Arn}/*"
+
+  # Orchestration: start/describe executions of this stack's state machine.
+  - Effect: Allow
+    Action:
+      - states:StartExecution
+      - states:DescribeExecution
+    Resource:
+      - Ref: OrchestrationStepFunctionsStateMachine
+      - Fn::Sub: "arn:${AWS::Partition}:states:${AWS::Region}:${AWS::AccountId}:execution:${self:custom.appName}-orchestration-${sls:stage}:*"
+
+  # Tracing.
+  - Effect: Allow
+    Action:
+      - xray:PutTraceSegments
+      - xray:PutTelemetryRecords
+    Resource: "*"
